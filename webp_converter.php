@@ -173,8 +173,52 @@ function convertToWebP($sourcePath, $quality = WEBP_QUALITY, $dryRun = false) {
     $ext = strtolower(pathinfo($sourcePath, PATHINFO_EXTENSION));
     $webpPath = preg_replace('/\.(jpg|jpeg|png)$/i', '.webp', $sourcePath);
     
+    // Check file exists and is readable
+    if (!file_exists($sourcePath)) {
+        return ['status' => 'error', 'message' => 'File not found', 'source' => $sourcePath];
+    }
+    
+    if (!is_readable($sourcePath)) {
+        return ['status' => 'error', 'message' => 'File not readable', 'source' => $sourcePath];
+    }
+    
+    // Skip if WebP already exists and is up to date
     if (file_exists($webpPath) && filemtime($webpPath) >= filemtime($sourcePath)) {
         return ['status' => 'skipped', 'message' => 'WebP already exists', 'source' => $sourcePath, 'webp' => $webpPath];
+    }
+    
+    // Validate image before processing
+    $imageInfo = @getimagesize($sourcePath);
+    if ($imageInfo === false) {
+        return ['status' => 'error', 'message' => 'Invalid or corrupted image', 'source' => $sourcePath];
+    }
+    
+    // Check actual image type matches extension
+    $mimeType = $imageInfo['mime'] ?? '';
+    $validTypes = [
+        'jpg' => ['image/jpeg'],
+        'jpeg' => ['image/jpeg'],
+        'png' => ['image/png'],
+    ];
+    
+    if (!isset($validTypes[$ext]) || !in_array($mimeType, $validTypes[$ext])) {
+        return ['status' => 'error', 'message' => 'Mime type mismatch: ' . $mimeType, 'source' => $sourcePath];
+    }
+    
+    // Check image dimensions - very large images may cause memory issues
+    $width = $imageInfo[0] ?? 0;
+    $height = $imageInfo[1] ?? 0;
+    $pixels = $width * $height;
+    
+    // Estimate memory needed (roughly 4 bytes per pixel for RGBA, plus overhead)
+    $estimatedMemory = $pixels * 4 * 2; // x2 for safety margin
+    $memoryLimit = ini_get('memory_limit');
+    $memoryLimitBytes = convertToBytes($memoryLimit);
+    $currentUsage = memory_get_usage(true);
+    $availableMemory = $memoryLimitBytes - $currentUsage;
+    
+    if ($estimatedMemory > $availableMemory && $memoryLimitBytes > 0) {
+        return ['status' => 'error', 'message' => 'Image too large (' . $width . 'x' . $height . ')', 'source' => $sourcePath];
     }
     
     if ($dryRun) {
@@ -182,36 +226,72 @@ function convertToWebP($sourcePath, $quality = WEBP_QUALITY, $dryRun = false) {
         return ['status' => 'dry_run', 'message' => 'Would convert', 'source' => $sourcePath, 'webp' => $webpPath, 'estimated_savings' => @filesize($sourcePath) * 0.3];
     }
     
+    // Attempt conversion with error suppression
     $image = null;
-    switch ($ext) {
-        case 'jpg':
-        case 'jpeg':
-            $image = @imagecreatefromjpeg($sourcePath);
-            break;
-        case 'png':
-            $image = @imagecreatefrompng($sourcePath);
-            if ($image) {
-                imagepalettetotruecolor($image);
-                imagealphablending($image, true);
-                imagesavealpha($image, true);
-            }
-            break;
+    $errorMsg = '';
+    
+    try {
+        switch ($ext) {
+            case 'jpg':
+            case 'jpeg':
+                $image = @imagecreatefromjpeg($sourcePath);
+                if (!$image) {
+                    $errorMsg = 'Failed to decode JPEG';
+                }
+                break;
+            case 'png':
+                $image = @imagecreatefrompng($sourcePath);
+                if ($image) {
+                    imagepalettetotruecolor($image);
+                    imagealphablending($image, true);
+                    imagesavealpha($image, true);
+                } else {
+                    $errorMsg = 'Failed to decode PNG';
+                }
+                break;
+        }
+    } catch (Throwable $e) {
+        $errorMsg = 'Exception: ' . $e->getMessage();
     }
     
     if (!$image) {
-        return ['status' => 'error', 'message' => 'Failed to read source', 'source' => $sourcePath];
+        return ['status' => 'error', 'message' => $errorMsg ?: 'Failed to read source', 'source' => $sourcePath];
     }
     
-    $success = @imagewebp($image, $webpPath, $quality);
+    // Attempt WebP creation
+    $success = false;
+    try {
+        $success = @imagewebp($image, $webpPath, $quality);
+    } catch (Throwable $e) {
+        $errorMsg = 'WebP encode failed: ' . $e->getMessage();
+    }
+    
     imagedestroy($image);
     
     if (!$success || !file_exists($webpPath)) {
-        return ['status' => 'error', 'message' => 'Failed to create WebP', 'source' => $sourcePath];
+        // Clean up partial file if it exists
+        if (file_exists($webpPath)) {
+            @unlink($webpPath);
+        }
+        return ['status' => 'error', 'message' => $errorMsg ?: 'Failed to create WebP', 'source' => $sourcePath];
+    }
+    
+    // Verify the created WebP is valid
+    $webpInfo = @getimagesize($webpPath);
+    if ($webpInfo === false) {
+        @unlink($webpPath);
+        return ['status' => 'error', 'message' => 'Created WebP is invalid', 'source' => $sourcePath];
     }
     
     $originalSize = filesize($sourcePath);
     $webpSize = filesize($webpPath);
     $savings = $originalSize - $webpSize;
+    
+    // If WebP is larger than original, delete it and skip
+    if ($webpSize >= $originalSize) {
+        @unlink($webpPath);
+        return ['status' => 'skipped', 'message' => 'WebP larger than original', 'source' => $sourcePath];
+    }
     
     return [
         'status' => 'converted',
@@ -223,6 +303,19 @@ function convertToWebP($sourcePath, $quality = WEBP_QUALITY, $dryRun = false) {
         'savings' => $savings,
         'savings_percent' => $originalSize > 0 ? round(($savings / $originalSize) * 100, 1) : 0,
     ];
+}
+
+function convertToBytes($memoryLimit) {
+    if ($memoryLimit === '-1') return PHP_INT_MAX;
+    $memoryLimit = trim($memoryLimit);
+    $last = strtolower($memoryLimit[strlen($memoryLimit) - 1]);
+    $value = intval($memoryLimit);
+    switch ($last) {
+        case 'g': $value *= 1024;
+        case 'm': $value *= 1024;
+        case 'k': $value *= 1024;
+    }
+    return $value;
 }
 
 function getWebPHtaccessRules() {
