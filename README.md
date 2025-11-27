@@ -33,7 +33,9 @@ WebP images are typically 25-35% smaller than JPEGs at equivalent quality. For a
 
 ## How the .htaccess Rules Work
 
-The tool adds rewrite rules that check if the browser supports WebP (via the Accept header). If it does, and a WebP version of the requested image exists, the server sends the WebP file instead. If not, it serves the original JPG/PNG.
+The tool creates a `.htaccess` file inside your `/img/p/` folder (not your main .htaccess). This is important because PrestaShop's URL rewriting in the main .htaccess happens before our WebP rules would be processed.
+
+By placing the rules in `/img/p/`, they're applied when Apache actually goes to serve the image file. The rules check if the browser supports WebP (via the Accept header). If it does, and a WebP version of the requested file exists, the server sends the WebP file instead.
 
 Your image URLs stay exactly the same. The swap happens transparently at the server level.
 
@@ -48,7 +50,7 @@ If you need to undo everything:
 ## Important
 
 - **Back up your files** before running any conversion
-- **Back up your .htaccess** before adding rules
+- **Your main .htaccess is not modified** — WebP rules go in `/img/p/.htaccess`
 - **Delete this tool** after use — don't leave it on a production server
 - Use the dry-run feature to preview before making changes
 
